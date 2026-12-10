@@ -60,6 +60,7 @@ C = {
     "accent_dark": "#1f5bd0",
     "accent_soft": "#e8f0ff",
     "ok": "#1a7f37",
+    "err": "#b3261e",
     "sel": "#e8f0fe",
     "chip_off": "#eceff3",
     "chip_on": "#e6f4ea",
@@ -190,9 +191,22 @@ class HostDialog(tk.Toplevel):
 
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=(12, 0))
+
+        status_row = ttk.Frame(self)
+        status_row.pack(fill="x", pady=(8, 0))
+        self.lbl_probe = ttk.Label(
+            status_row, text="填好地址和凭据后可以先测一下，再决定要不要保存",
+            foreground=C["dim"], wraplength=560, justify="left",
+        )
+        self.lbl_probe.pack(side="left", fill="x", expand=True)
+
         ttk.Label(bar, text="保存前会先校验配置，原文件备份为 .bak", foreground=C["dim"]).pack(side="left")
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="保存", style="Primary.TButton", command=self.save).pack(side="right", padx=(0, 8))
+        self.btn_probe = ttk.Button(
+            bar, text="测试连接", style="Ghost.TButton", command=self.test_connection
+        )
+        self.btn_probe.pack(side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda e: self.destroy())
         self.grab_set()
@@ -496,6 +510,81 @@ class HostDialog(tk.Toplevel):
             "sudo_password_mode": mode_key(self.vars["sudo_password_mode_label"]),
             "sudo_password_env": str(self.vars["sudo_password_env"].get()).strip(),
         }
+
+    # ------------------------------------------------------------- 测试连接
+    def test_connection(self) -> None:
+        """用**当前表单里**的凭据试一次，不保存、不写配置、不污染连接池。"""
+        try:
+            data = self.payload()
+        except ConfigError as exc:
+            self.lbl_probe.configure(text=f"参数有误：{exc}", foreground=C["err"])
+            return
+        if not data["host"]:
+            self.lbl_probe.configure(text="先填主机地址", foreground=C["err"])
+            return
+
+        alias = data["alias"] or data["host"]
+        try:
+            from .config import parse_host
+            from .config_store import build_entry, read_host_raw
+
+            # 取磁盘上的原始条目：编辑已有主机时密码框是空的，靠它补上「已保存的凭据」
+            existing_raw = read_host_raw(self.app.cfg_path, alias)
+            entry = build_entry(data, existing_raw, alias)
+            host = parse_host(alias, entry)
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_probe.configure(text=f"配置不完整：{exc}", foreground=C["err"])
+            return
+
+        self.btn_probe.configure(state="disabled", text="测试中…")
+        self.lbl_probe.configure(
+            text=f"正在连接 {host.user}@{host.host}:{host.port}（{host.auth.method}）…",
+            foreground=C["dim"],
+        )
+
+        def work() -> None:
+            try:
+                from .pool import probe_host
+
+                result = probe_host(host, timeout=20.0)
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "elapsed_ms": 0}
+            try:
+                self.after(0, lambda: self._probe_done(result))
+            except Exception as exc:  # noqa: BLE001 - 窗口已关或没有主循环
+                log_line(f"probe result delivery failed: {type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True, name="ssh-mcp-probe").start()
+
+    def _probe_done(self, result: dict) -> None:
+        try:
+            self.btn_probe.configure(state="normal", text="测试连接")
+        except Exception:  # noqa: BLE001
+            return
+        if result.get("ok"):
+            parts = [f"✅ 连接成功（{result['elapsed_ms']}ms）"]
+            info = (result.get("uname") or "").strip()
+            if info:
+                first = info.splitlines()[0][:120]
+                # 解码失败的字符（探测命令在目标上不存在时常见）宁可不显示，也别摆在界面上
+                if "\ufffd" not in first and first:
+                    parts.append(first)
+            if result.get("sudo_ok") is True:
+                parts.append("sudo 密码正确")
+            elif result.get("sudo_ok") is False:
+                parts.append(f"⚠ sudo 失败：{(result.get('sudo_error') or '')[:120]}")
+            self.lbl_probe.configure(text="  ·  ".join(p for p in parts if p), foreground=C["ok"])
+            return
+        stage = {
+            "connect": "连不上",
+            "auth": "认证失败",
+            "auth_ok": "认证通过但执行探测命令失败",
+            "sudo": "sudo 验证失败",
+        }.get(str(result.get("stage")), "失败")
+        self.lbl_probe.configure(
+            text=f"❌ {stage}（{result.get('elapsed_ms', 0)}ms）\n{result.get('error') or ''}",
+            foreground=C["err"],
+        )
 
     def save(self) -> None:
         try:

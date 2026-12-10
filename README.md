@@ -4,7 +4,7 @@
 配了一个原生桌面端（tkinter，无浏览器、无 Electron），增删主机就是在窗口里填表。
 
 > **作者**：[初颜Sir](https://github.com/ChuYanSir) · chuyansir@163.com
-> **仓库**：<https://github.com/ChuYanSir/ssh-mcp> · **版本**：v1.6.2
+> **仓库**：<https://github.com/ChuYanSir/ssh-mcp> · **版本**：v1.7.0
 
 [![ci](https://github.com/ChuYanSir/ssh-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ChuYanSir/ssh-mcp/actions/workflows/ci.yml)
 [![release](https://github.com/ChuYanSir/ssh-mcp/actions/workflows/release.yml/badge.svg)](https://github.com/ChuYanSir/ssh-mcp/actions/workflows/release.yml)
@@ -61,6 +61,23 @@ cd E:\Temp\AiWork\ssh-mcp
 
 编辑对话框分三个页签：**基本信息 / 认证与 sudo / 高级**（core 字段、私钥或密码、凭据存储位置、
 sudo 用户与密码、shell 类型、超时、host key 策略、跳板机）。
+
+### 保存之前先测一下
+
+对话框底部有 **测试连接**：用**当前表单里**的地址和凭据真的连一次，**不保存、不写配置、
+不占用连接池**。密码填错、端口不通、私钥没装，都能在保存前看到具体原因。
+
+![测试连接](docs/ui-probe.png)
+
+| 情况 | 提示 |
+|---|---|
+| 成功 | `✅ 连接成功（86ms）· <目标系统信息>`；配了 sudo 会再补一句「sudo 密码正确」 |
+| 密码/私钥被拒 | `❌ 认证失败` + 具体建议（密码来源、`authorized_keys`、公钥指纹与完整公钥） |
+| 端口不通 | `❌ 连不上` + `拒绝连接` / `超时` / `域名解析失败` 三者之一，指名是地址还是防火墙的问题 |
+| 地址没填 | `先填主机地址` |
+
+编辑已有主机时密码框是空的（不回显），此时测试会用**磁盘上已保存的凭据**——也就是验证
+「现在这套配置到底还能不能连」，而不是用空密码瞎试。
 
 ### 写入配置的四个保险
 

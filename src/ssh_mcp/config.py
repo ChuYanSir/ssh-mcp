@@ -319,6 +319,47 @@ class ServerConfig:
         return host
 
 
+def parse_host(alias: str, entry: dict[str, Any], defaults: dict[str, Any] | None = None) -> Host:
+    """把 servers.yaml 里 hosts.<alias> 的一段 dict 变成 Host。
+
+    单独抽出来是为了让桌面端能在「还没保存」的状态下，用表单里的内容构造一个
+    临时 Host 去测连接（见 desktop.ProbeRequest）。
+    """
+    alias = str(alias)
+    if not isinstance(entry, dict):
+        raise ConfigError(f"hosts.{alias} 必须是 map")
+    defaults = defaults or {}
+    merged: dict[str, Any] = {**{k: _expand(defaults[k]) for k in defaults}, **entry}
+    host_field = merged.pop("host", None)
+    if not host_field:
+        raise ConfigError(f"hosts.{alias} 缺少 host")
+    merged.setdefault("host_key_policy", DEFAULT_HOST_KEY_POLICY)
+    merged["host_key_policy"] = str(merged["host_key_policy"]).lower()
+    if merged["host_key_policy"] not in VALID_HOST_KEY_POLICY:
+        raise ConfigError(f"hosts.{alias}.host_key_policy 非法: {merged['host_key_policy']}")
+    merged["shell_kind"] = str(merged.get("shell_kind", "posix")).lower()
+    if merged["shell_kind"] not in VALID_SHELL_KINDS:
+        raise ConfigError(f"hosts.{alias}.shell_kind 非法: {merged['shell_kind']}")
+    merged["known_hosts"] = _expand_path(merged.get("known_hosts"))
+    auth = Auth.from_mapping(merged.pop("auth", None))
+    sudo = Sudo.from_mapping(merged.pop("sudo", None))
+    tags = _as_list(merged.pop("tags", None))
+    allowed = set(Host.__dataclass_fields__) - {"alias", "host", "auth", "sudo", "tags"}
+    unknown = set(merged) - allowed
+    if unknown:
+        raise ConfigError(f"hosts.{alias} 存在未知字段: {sorted(unknown)}")
+    merged.pop("description", None)
+    return Host(
+        alias=alias,
+        host=str(host_field),
+        auth=auth,
+        sudo=sudo,
+        tags=tags,
+        description=str(entry.get("description", "") or ""),
+        **merged,
+    )
+
+
 _DEFAULT_KEYS = {
     "port", "user", "connect_timeout", "command_timeout", "max_output_bytes",
     "keepalive", "host_key_policy", "known_hosts", "encoding", "shell_kind",
@@ -378,38 +419,7 @@ def load_config(path: str | None = None) -> ServerConfig:
 
     hosts: dict[str, Host] = {}
     for alias, entry in hosts_raw.items():
-        alias = str(alias)
-        if not isinstance(entry, dict):
-            raise ConfigError(f"hosts.{alias} 必须是 map")
-        merged: dict[str, Any] = {**{k: _expand(defaults[k]) for k in defaults}, **entry}
-        host_field = merged.pop("host", None)
-        if not host_field:
-            raise ConfigError(f"hosts.{alias} 缺少 host")
-        merged.setdefault("host_key_policy", DEFAULT_HOST_KEY_POLICY)
-        merged["host_key_policy"] = str(merged["host_key_policy"]).lower()
-        if merged["host_key_policy"] not in VALID_HOST_KEY_POLICY:
-            raise ConfigError(f"hosts.{alias}.host_key_policy 非法: {merged['host_key_policy']}")
-        merged["shell_kind"] = str(merged.get("shell_kind", "posix")).lower()
-        if merged["shell_kind"] not in VALID_SHELL_KINDS:
-            raise ConfigError(f"hosts.{alias}.shell_kind 非法: {merged['shell_kind']}")
-        merged["known_hosts"] = _expand_path(merged.get("known_hosts"))
-        auth = Auth.from_mapping(merged.pop("auth", None))
-        sudo = Sudo.from_mapping(merged.pop("sudo", None))
-        tags = _as_list(merged.pop("tags", None))
-        allowed = set(Host.__dataclass_fields__) - {"alias", "host", "auth", "sudo", "tags"}
-        unknown = set(merged) - allowed
-        if unknown:
-            raise ConfigError(f"hosts.{alias} 存在未知字段: {sorted(unknown)}")
-        merged.pop("description", None)
-        hosts[alias] = Host(
-            alias=alias,
-            host=str(host_field),
-            auth=auth,
-            sudo=sudo,
-            tags=tags,
-            description=str(entry.get("description", "") or ""),
-            **merged,
-        )
+        hosts[str(alias)] = parse_host(str(alias), entry, defaults)
 
     policy = Policy.from_mapping(raw.get("policy"))
     audit_raw = raw.get("audit") or {}

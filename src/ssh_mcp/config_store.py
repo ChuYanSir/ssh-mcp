@@ -275,6 +275,17 @@ def build_entry(payload: dict[str, Any], existing: dict[str, Any], alias: str) -
     return entry
 
 
+def read_host_raw(config_path: Path, alias: str) -> dict[str, Any]:
+    """读回某台主机在磁盘上的原始配置（含凭据字段的引用，不含展开后的明文）。
+
+    桌面端「测试连接」用它：编辑已有主机时，表单里的密码框是空的（不回显），
+    需要拿磁盘上的凭据来源补上，才能用「留空 = 不修改」的语义测出真实凭据。
+    """
+    raw = _read_raw(config_path)
+    entry = (raw.get("hosts") or {}).get(alias)
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
 def upsert_host(config_path: Path, alias: str, payload: dict[str, Any]) -> dict[str, Any]:
     alias = alias.strip()
     if not alias:

@@ -13,6 +13,7 @@ import io
 import posixpath
 import re
 import shlex
+import socket
 import threading
 import time
 import uuid
@@ -149,6 +150,147 @@ def auth_failure_message(host: Host, pkey: paramiko.PKey | None = None) -> str:
     else:
         hints = "\n  agent 方式被拒：确认 ssh-agent 已启动且 ssh-add 过这把 key（ssh-add -l 能列出来）"
     return head + hints
+
+
+PROBE_COMMANDS = {
+    "posix": "uname -a 2>/dev/null || uname; id; hostname",
+    "cmd": "ver & whoami & hostname",
+    "powershell": "Write-Output ('PowerShell ' + $PSVersionTable.PSVersion.ToString()); whoami; hostname",
+}
+
+
+def probe_host(
+    host: Host,
+    *,
+    timeout: float = 20.0,
+    check_sudo: bool = True,
+) -> dict[str, Any]:
+    """**不经过连接池**地试一次：能不能登录、是什么系统、sudo 密码对不对。
+
+    桌面端「新增/编辑主机 → 测试连接」用它：可以用表单里尚未保存的凭据，
+    测完就断开，既不污染连接池，也不写任何配置。
+    """
+    started = time.perf_counter()
+    result: dict[str, Any] = {
+        "alias": host.alias,
+        "target": f"{host.host}:{host.port}",
+        "user": host.user,
+        "auth": host.auth.method,
+        "ok": False,
+        "stage": "connect",
+        "uname": "",
+        "sudo_ok": None,
+        "sudo_error": None,
+        "error": None,
+        "elapsed_ms": 0,
+    }
+
+    pool = SSHPool(_probe_config(host))
+    client = None
+    pkey = None
+    try:
+        # 先解析凭据：密码/私钥有问题时给出的错误比 paramiko 的更有用
+        if host.auth.method == "password":
+            host.auth.resolve_password()
+        elif host.auth.method == "key":
+            pem = host.auth.resolve_key_content()
+            if pem:
+                pkey = load_inline_key(pem, host.auth.resolve_passphrase(), host.alias)
+            elif not host.auth.key_file:
+                raise SSHExecError(
+                    f"hosts.{host.alias}.auth 使用 key 方式，但 key_file / key_content 都没配"
+                )
+            elif not Path(host.auth.key_file).expanduser().is_file():
+                raise SSHExecError(f"私钥文件不存在：{host.auth.key_file}")
+
+        client, _jump = pool._connect_sync(host)
+        result["stage"] = "auth_ok"
+
+        cmd = PROBE_COMMANDS.get(host.shell_kind, PROBE_COMMANDS["posix"])
+        code, out, err, _trunc, _to = pool._exec_sync(
+            _Chan(client=client, host=host),
+            cmd,
+            timeout=timeout,
+            max_bytes=65536,
+            sudo_password=None,
+            encoding=host.encoding,
+        )
+        text = (out or err).decode(host.encoding, errors="replace").strip()
+        result["uname"] = text
+        result["ok"] = True
+        result["stage"] = "ready"
+        result["exit_code"] = code
+
+        if check_sudo and host.sudo is not None:
+            result["stage"] = "sudo"
+            try:
+                pw = host.sudo.resolve_password()
+            except Exception as exc:  # noqa: BLE001
+                result["sudo_ok"] = False
+                result["sudo_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                # 强制要密码（-k）才能验证密码本身对不对；NOPASSWD 时也会成功
+                sudo_cmd = "sudo -S -k -p '' whoami"
+                code2, out2, err2, _t2, _to2 = pool._exec_sync(
+                    _Chan(client=client, host=host),
+                    sudo_cmd,
+                    timeout=timeout,
+                    max_bytes=4096,
+                    sudo_password=pw,
+                    encoding=host.encoding,
+                )
+                ok_sudo = code2 == 0 and b"root" in (out2 or b"")
+                result["sudo_ok"] = ok_sudo
+                if not ok_sudo:
+                    msg = (err2 or out2 or b"").decode(host.encoding, errors="replace").strip()
+                    result["sudo_error"] = msg[:300] or f"exit {code2}"
+        result["stage"] = "done"
+    except SSHExecError as exc:
+        # _connect_sync 已经把 AuthenticationException 换成带公钥提示的友好文案了
+        cause = exc.__cause__
+        if isinstance(cause, paramiko.AuthenticationException) or "认证失败" in str(exc):
+            result["error"] = str(exc)
+            result["stage"] = "auth"
+        else:
+            result["error"] = str(exc)
+            result["stage"] = "connect"
+    except paramiko.AuthenticationException as exc:
+        result["error"] = auth_failure_message(host, pkey)
+        result["stage"] = "auth"
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in msg.lower():
+            result["error"] = (
+                f"连接 {host.host}:{host.port} 超时（{timeout:g}s）："
+                "检查地址/端口是否正确、目标是否在防火墙后面、网络是否可达"
+            )
+            result["stage"] = "connect"
+        elif "Connection refused" in msg or "refused" in msg.lower():
+            result["error"] = (
+                f"{host.host}:{host.port} 拒绝连接：端口没开，或 sshd 没在该端口监听"
+            )
+            result["stage"] = "connect"
+        elif isinstance(exc, socket.gaierror) or "Name or service not known" in msg:
+            result["error"] = f"域名解析失败：{host.host}"
+            result["stage"] = "connect"
+        else:
+            result["error"] = msg
+    finally:
+        if client is not None:
+            try:
+                pool._close_sync(client)
+            except Exception:  # noqa: BLE001
+                pass
+        result["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+    return result
+
+
+def _probe_config(host: Host) -> ServerConfig:
+    """给 probe_host 用的最小配置：只要一台主机，策略全放开（不会写审计）。"""
+    cfg = ServerConfig(hosts={host.alias: host})
+    cfg.policy.allow_sudo = True
+    cfg.audit.enabled = False
+    return cfg
 
 
 @dataclass
