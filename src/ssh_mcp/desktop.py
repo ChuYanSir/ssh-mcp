@@ -1935,6 +1935,13 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ list
     def _refresh_hosts(self) -> None:
+        # 列表永远以磁盘为准：保存后即使异步回调没跑，这里也会发现变化并重载。
+        # （以前「保存没反应 / 编辑报 KeyError」就是 rt 与磁盘不一致造成的）
+        try:
+            if self.rt.maybe_reload():
+                self._term("# 检测到 servers.yaml 变化，已自动重新加载", "dim")
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"maybe_reload failed: {type(exc).__name__}: {exc}")
         cfg = self.rt.cfg
         conns = {c["alias"]: c for c in self.rt.pool.status()}
         keep = self._current
@@ -2059,15 +2066,48 @@ class App(tk.Tk):
         alias = self._require_selection()
         if not alias:
             return
-        host = self.rt.cfg.hosts[alias].describe()
+        host = self._host_for_dialog(alias)
+        if host is None:
+            return
         dlg = HostDialog(self, host)
         self.wait_window(dlg)
         if dlg.result:
             self._after_save(dlg.result["alias"])
 
+    def _host_for_dialog(self, alias: str) -> dict[str, Any] | None:
+        """把某台主机变成对话框能吃的 dict。
+
+        不能直接 `self.rt.cfg.hosts[alias]`：列表可能是刚 reload 出来的，
+        而运行时配置还停在旧版本（或者反过来），那样点「编辑」就会 KeyError，
+        界面上表现成「点了没反应」。
+        """
+        host = self.rt.cfg.hosts.get(alias)
+        if host is not None:
+            return host.describe()
+        try:
+            from .config import load_config
+
+            fresh = load_config(str(self.cfg_path))
+        except Exception as exc:  # noqa: BLE001
+            self._term(f"[读取配置失败] {type(exc).__name__}: {exc}", "err")
+            log_line(f"on_edit load_config failed: {exc}")
+            return None
+        fresh_host = fresh.hosts.get(alias)
+        if fresh_host is None:
+            messagebox.showwarning(
+                "主机已不存在",
+                f"配置里没有 {alias!r} 了（可能被别的窗口或手工改过）。\n列表已刷新。",
+                parent=self,
+            )
+            self._refresh_hosts()
+            return None
+        return fresh_host.describe()
+
     def _after_save(self, alias: str) -> None:
         self._current = alias
         self._reload("已保存 " + alias)
+        # 保存成功的可见反馈：状态栏 + 详情面板都会跟着 _refresh_hosts 更新
+        self._update_status()
 
     def on_delete(self) -> None:
         alias = self._require_selection()
@@ -2197,19 +2237,32 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- reload
     def _reload(self, message: str | None = None) -> None:
-        async def job() -> None:
-            await self.rt.pool.close()
-            self.rt.reload()
+        """保存后立刻重载配置并刷新列表。
 
-        def done(_: Any) -> None:
-            self._refresh_hosts()
-            if message:
-                self._term(f"# {message}", "dim")
-                if self.service.status()["running"]:
-                    self._term("# 常驻 MCP 服务会在下次工具调用时自动读到新配置，无需重启", "dim")
-            self._update_status()
-
-        self.runner.submit(job(), on_done=done)
+       以前这里走 `runner.submit(...)`，一旦那个事件循环出问题，`done` 不执行，
+        界面就停在旧数据上——用户看到的就是「点击保存没反应」。
+        `Runtime.reload()` 本身只读一个小 yaml、换一个 pool（旧连接后台关闭），
+        同步调用足够快，所以直接同步做，失败也当场报出来。
+        """
+        try:
+            ok = self.rt.reload()
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"reload failed: {type(exc).__name__}: {exc}")
+            self._term(f"[重新加载配置失败] {type(exc).__name__}: {exc}", "err")
+            ok = False
+        if not ok and self.rt.last_reload_error:
+            self._term(f"[配置有误] {self.rt.last_reload_error}", "err")
+            messagebox.showerror(
+                "配置未生效",
+                f"{self.rt.last_reload_error}\n\n文件已保存，但内容没能加载。修正后点「刷新」即可。",
+                parent=self,
+            )
+        self._refresh_hosts()
+        if message:
+            self._term(f"# {message}", "dim")
+            if self.service.status()["running"]:
+                self._term("# 常驻 MCP 服务会在下次工具调用时自动读到新配置，无需重启", "dim")
+        self._update_status()
 
     # --------------------------------------------------------------- service
     def build_http_config(self) -> str:
